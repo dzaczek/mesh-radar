@@ -1,6 +1,6 @@
 require('dotenv').config();
 const { fetchAllMessages, fetchNeighbours } = require('./api');
-const { hasVirtualNode, upsertHearing, getTrackedNodes } = require('./store');
+const { hasVirtualNode, upsertHearing, upsertTextMessage, getTrackedNodes } = require('./store');
 const { getNodeWithCache } = require('./nodes');
 const TRIANGULATION_SOURCE  = process.env.TRIANGULATION_SOURCE || 'both';
 
@@ -12,15 +12,42 @@ async function collectMessagesForNode(trackedNodeId) {
   let inserted = 0;
   for (const msg of messages) {
     const gatewayId = String(msg.gateway_id || msg.gatewayId || '');
-    if (!gatewayId) continue;
-
-    const timestamp = msg.created_at
+    const createdAt = msg.created_at
       ? Math.floor(new Date(msg.created_at).getTime() / 1000)
       : Math.floor(Date.now() / 1000);
+    const updatedAt = msg.updated_at
+      ? Math.floor(new Date(msg.updated_at).getTime() / 1000)
+      : createdAt;
+    const timestamp = msg.rx_time != null
+      ? parseInt(String(msg.rx_time), 10)
+      : createdAt;
 
-    const nodeInfo = await getNodeWithCache(gatewayId);
+    const nodeInfo = gatewayId ? await getNodeWithCache(gatewayId) : null;
+    upsertTextMessage({
+      tracked_node_id: trackedNodeId,
+      source_message_id: String(msg.id),
+      packet_id: msg.packet_id != null ? String(msg.packet_id) : null,
+      from_node_id: String(msg.from || trackedNodeId),
+      to_node_id: msg.to != null ? String(msg.to) : null,
+      gateway_id: gatewayId || null,
+      gateway_name: nodeInfo ? (nodeInfo.long_name || nodeInfo.short_name || gatewayId) : (gatewayId || null),
+      gateway_lat: nodeInfo ? nodeInfo.lat : null,
+      gateway_lon: nodeInfo ? nodeInfo.lon : null,
+      channel: msg.channel ?? null,
+      channel_id: msg.channel_id || null,
+      text: String(msg.text || ''),
+      rx_time: Number.isFinite(timestamp) ? timestamp : createdAt,
+      created_at: createdAt,
+      updated_at: updatedAt,
+      rx_snr: msg.rx_snr != null ? parseFloat(msg.rx_snr) : (msg.snr ?? null),
+      rx_rssi: msg.rx_rssi ?? msg.rssi ?? null,
+      hop_limit: msg.hop_limit ?? null,
+      source: 'api',
+    });
+
+    if (!gatewayId) continue;
     if (nodeInfo && (nodeInfo.lat == null || nodeInfo.lon == null)) {
-      continue; // no position — skip silently
+      continue; // keep text message, skip hearing without map point
     }
 
     const result = upsertHearing({
@@ -110,4 +137,4 @@ async function collect() {
   return total;
 }
 
-module.exports = { collect, getNodeWithCache };
+module.exports = { collect, collectMessagesForNode, getNodeWithCache };

@@ -1,7 +1,7 @@
 require('dotenv').config();
 const mqtt = require('mqtt');
 const protobuf = require('protobufjs');
-const { upsertHearing, getTrackedNodes } = require('./store');
+const { upsertHearing, upsertTextMessage, getTrackedNodes } = require('./store');
 const { getNodeWithCache } = require('./nodes');
 const { normalizeNodeId } = require('./node-utils');
 const MQTT_BROKER = process.env.MQTT_BROKER || 'mqtt://mqtt.meshtastic.org';
@@ -41,6 +41,40 @@ function getTrackedNodeIds() {
   return new Set(getTrackedNodes().map((node) => String(node.node_id)));
 }
 
+async function handleTextMessage({ from, to, id, timestamp, rx_snr, rx_rssi, gatewayId, channel, channelId, text, hopLimit }) {
+  const trackedNodeId = normalizeNodeId(from);
+  if (!trackedNodeId) return;
+
+  const trackedNodeIds = getTrackedNodeIds();
+  if (!trackedNodeIds.has(trackedNodeId)) return;
+
+  const gatewayDecStr = gatewayHexToDecStr(gatewayId);
+  const nodeInfo = gatewayDecStr ? await getNodeWithCache(gatewayDecStr) : null;
+  const createdAt = timestamp || Math.floor(Date.now() / 1000);
+
+  upsertTextMessage({
+    tracked_node_id: trackedNodeId,
+    source_message_id: `mqtt:${trackedNodeId}:${String(id || createdAt)}:${gatewayDecStr || gatewayId || 'unknown'}`,
+    packet_id: id != null ? String(id) : null,
+    from_node_id: trackedNodeId,
+    to_node_id: to != null ? String(to) : null,
+    gateway_id: gatewayDecStr || null,
+    gateway_name: nodeInfo ? (nodeInfo.long_name || nodeInfo.short_name || gatewayId) : (gatewayDecStr || gatewayId || null),
+    gateway_lat: nodeInfo ? nodeInfo.lat : null,
+    gateway_lon: nodeInfo ? nodeInfo.lon : null,
+    channel: channel ?? null,
+    channel_id: channelId || null,
+    text: String(text || ''),
+    rx_time: createdAt,
+    created_at: createdAt,
+    updated_at: createdAt,
+    rx_snr: rx_snr ?? null,
+    rx_rssi: rx_rssi ?? null,
+    hop_limit: hopLimit ?? null,
+    source: 'mqtt',
+  });
+}
+
 async function handlePacket({ from, to, id, rx_time, rx_snr, rx_rssi, gatewayId, channelId }) {
   const trackedNodeId = normalizeNodeId(from);
   if (!trackedNodeId) return;
@@ -50,6 +84,7 @@ async function handlePacket({ from, to, id, rx_time, rx_snr, rx_rssi, gatewayId,
 
   const gatewayDecStr = gatewayHexToDecStr(gatewayId);
   if (!gatewayDecStr) return;
+  if (gatewayDecStr === trackedNodeId) return;
 
   const timestamp = rx_time || Math.floor(Date.now() / 1000);
   const nodeInfo = await getNodeWithCache(gatewayDecStr);
@@ -126,6 +161,23 @@ async function startMqttListener({ onStats } = {}) {
         // Wyciągnij gateway z tematu: msh/region/2/json/channel/!gateway
         const parts = topic.split('/');
         const gwHex = parts[parts.length - 1];
+        const channelId = msg.channel_id || parts[parts.length - 2];
+
+        if (msg.type === 'text') {
+          await handleTextMessage({
+            from: fromId,
+            to: msg.to,
+            id: msg.id,
+            timestamp: msg.timestamp,
+            rx_snr: msg.snr,
+            rx_rssi: msg.rssi,
+            gatewayId: gwHex,
+            channel: msg.channel,
+            channelId,
+            text: msg.payload?.text ?? msg.text ?? '',
+            hopLimit: msg.hop_limit ?? msg.hopLimit ?? null,
+          });
+        }
 
         await handlePacket({
           from: fromId,
@@ -135,7 +187,7 @@ async function startMqttListener({ onStats } = {}) {
           rx_snr: msg.snr,
           rx_rssi: msg.rssi,
           gatewayId: gwHex,
-          channelId: msg.channel_id || parts[parts.length - 2],
+          channelId,
         });
         if (getTrackedNodeIds().has(fromId)) stats.ours++;
         return;

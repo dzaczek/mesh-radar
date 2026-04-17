@@ -4,7 +4,7 @@ const express = require('express');
 const path = require('path');
 const cron = require('node-cron');
 
-const { collect } = require('./collector');
+const { collect, collectMessagesForNode } = require('./collector');
 const { startMqttListener } = require('./mqtt-collector');
 const {
   getGatewayStats,
@@ -18,14 +18,23 @@ const {
   addTrackedNode,
   removeTrackedNode,
   getNode,
+  getTextMessagesInRange,
+  getTextMessageSummary,
+  getTextMessageMapPoints,
 } = require('./store');
 const { weightedCentroid } = require('./triangulate');
 const { normalizeNodeId, toHexNodeId } = require('./node-utils');
-const { getNodeWithCache, listKnownNodes, searchNodes } = require('./nodes');
+const { getNodeDetails, getNodeWithCache, listKnownNodes, searchNodes } = require('./nodes');
 const { createPanelAuthMiddleware, getAuthConfig } = require('./auth');
 const { sendTextToMesh } = require('./mqtt-publisher');
 const { getMeshtasticEnums } = require('./meshtastic-schema');
-const { deleteVirtualNode, listVirtualNodes, saveVirtualNode } = require('./virtual-nodes');
+const { deleteVirtualNode, getVirtualNodeProfile, listVirtualNodes, saveVirtualNode } = require('./virtual-nodes');
+const {
+  announceVirtualNode,
+  sendVirtualTextMessage,
+  stopAllVirtualMqttSimulation,
+  syncVirtualMqttSimulation,
+} = require('./mqtt-simulator');
 
 const PORT = parseInt(process.env.WEB_PORT || '3000', 10);
 const POLL_INTERVAL = parseInt(process.env.POLL_INTERVAL_MINUTES || '15', 10);
@@ -192,6 +201,36 @@ function normalizeTargetList(value) {
   return [];
 }
 
+function getVirtualMqttSender(nodeId) {
+  const profile = getVirtualNodeProfile(nodeId);
+  if (!profile || !profile.mqtt_enabled) return null;
+  return profile;
+}
+
+function buildNodeDetailResponse(nodeId, detail, virtualProfile = null) {
+  const tracked = getTrackedNodes().find((entry) => String(entry.node_id) === String(nodeId));
+  const cached = getNode(nodeId);
+  const apiNode = detail?.api_node || null;
+  const mqttSeenAt = apiNode?.mqtt_connection_state_updated_at || null;
+
+  return {
+    node_id: String(nodeId),
+    hex_id: detail?.hex_id || toHexNodeId(nodeId),
+    tracked_label: tracked?.label || null,
+    is_virtual: Boolean(virtualProfile),
+    long_name: detail?.long_name || cached?.long_name || tracked?.label || String(nodeId),
+    short_name: detail?.short_name || cached?.short_name || null,
+    lat: detail?.lat ?? cached?.lat ?? null,
+    lon: detail?.lon ?? cached?.lon ?? null,
+    altitude: detail?.altitude ?? cached?.altitude ?? null,
+    last_heard: detail?.last_heard ?? cached?.last_heard ?? null,
+    mqtt_direct_possible: Boolean(mqttSeenAt),
+    mqtt_connection_state_updated_at: mqttSeenAt,
+    api_node: apiNode,
+    virtual_profile: virtualProfile,
+  };
+}
+
 function createServer() {
   const app = express();
   const panelAuth = createPanelAuthMiddleware();
@@ -203,6 +242,7 @@ function createServer() {
   app.get('/api/config', (_req, res) => {
     res.json({
       auth: getAuthConfig(),
+      mqtt_broker: process.env.MQTT_BROKER || null,
       mqtt_publish_enabled: Boolean(
         process.env.MQTT_PUBLISH_TOPIC && process.env.MQTT_PUBLISH_FROM_NODE_ID
       ),
@@ -228,6 +268,27 @@ function createServer() {
       });
 
       res.json({ nodes });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/node-details', async (req, res) => {
+    try {
+      const nodeId = resolveTrackedNodeId(req.query.node_id);
+      if (!nodeId) {
+        res.json({ node: null });
+        return;
+      }
+
+      const detail = await getNodeDetails(nodeId, {
+        forceRefresh: String(req.query.refresh || '0') === '1',
+      });
+      const virtualProfile = getVirtualNodeProfile(nodeId);
+
+      res.json({
+        node: buildNodeDetailResponse(nodeId, detail, virtualProfile),
+      });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -305,8 +366,8 @@ function createServer() {
 
   app.post('/api/mqtt/send-summary', async (req, res) => {
     try {
-      const nodeId = resolveTrackedNodeId(req.body?.node_id);
-      if (!nodeId) {
+      const sourceNodeId = resolveTrackedNodeId(req.body?.source_node_id || req.body?.node_id);
+      if (!sourceNodeId) {
         res.status(400).json({ error: 'tracked node is required' });
         return;
       }
@@ -318,18 +379,190 @@ function createServer() {
       }
 
       const windowParam = req.body?.window || '24h';
-      const message = buildSummaryText(nodeId, windowParam);
+      const message = buildSummaryText(sourceNodeId, windowParam);
+      const channel = req.body?.channel;
+      if (channel != null && String(channel).trim() !== '') {
+        const parsedChannel = parseInt(String(channel), 10);
+        if (!Number.isInteger(parsedChannel) || parsedChannel < 0) {
+          res.status(400).json({ error: 'channel must be an integer >= 0' });
+          return;
+        }
+      }
+      const virtualSender = getVirtualMqttSender(sourceNodeId);
 
       for (const target of targets) {
-        await sendTextToMesh({ toNodeId: target, text: message });
+        if (virtualSender) {
+          await sendVirtualTextMessage(virtualSender, { toNodeId: target, text: message, channel });
+        } else {
+          await sendTextToMesh({ toNodeId: target, text: message, channel });
+        }
       }
 
       res.json({
         ok: true,
-        node_id: nodeId,
+        node_id: sourceNodeId,
+        source_node_id: sourceNodeId,
+        sender_mode: virtualSender ? 'virtual' : 'downlink',
         targets,
         message,
+        channel: channel == null || String(channel).trim() === '' ? null : parseInt(String(channel), 10),
         count: targets.length,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/mqtt/send-text', async (req, res) => {
+    try {
+      const text = String(req.body?.text || '').trim();
+      if (!text) {
+        res.status(400).json({ error: 'text is required' });
+        return;
+      }
+
+      const channel = req.body?.channel;
+      if (channel != null && String(channel).trim() !== '') {
+        const parsedChannel = parseInt(String(channel), 10);
+        if (!Number.isInteger(parsedChannel) || parsedChannel < 0) {
+          res.status(400).json({ error: 'channel must be an integer >= 0' });
+          return;
+        }
+      }
+
+      const sourceNodeId = resolveTrackedNodeId(req.body?.source_node_id);
+      const virtualSender = sourceNodeId ? getVirtualMqttSender(sourceNodeId) : null;
+
+      if (virtualSender) {
+        const targets = normalizeTargetList(req.body?.targets);
+        const directTarget = normalizeNodeId(req.body?.to_node_id);
+        const resolvedTargets = targets.length ? targets : (directTarget ? [directTarget] : []);
+        const sendTargets = resolvedTargets.length ? resolvedTargets : [null];
+        const results = [];
+
+        for (const target of sendTargets) {
+          results.push(await sendVirtualTextMessage(virtualSender, {
+            toNodeId: target,
+            text,
+            channel,
+          }));
+        }
+
+        res.json({
+          ok: true,
+          sender_mode: 'virtual',
+          source_node_id: sourceNodeId,
+          text,
+          channel: channel == null || String(channel).trim() === '' ? null : parseInt(String(channel), 10),
+          broadcast: !resolvedTargets.length,
+          targets: resolvedTargets,
+          count: results.length,
+          results,
+        });
+        return;
+      }
+
+      const nodeId = resolveTrackedNodeId(req.body?.node_id || req.body?.to_node_id);
+      if (!nodeId) {
+        res.status(400).json({ error: 'tracked node is required' });
+        return;
+      }
+
+      const result = await sendTextToMesh({
+        toNodeId: nodeId,
+        text,
+        channel,
+      });
+
+      res.json({
+        ok: true,
+        sender_mode: 'downlink',
+        to_node_id: nodeId,
+        text,
+        topic: result.topic,
+        payload: result.payload,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/text-messages', async (req, res) => {
+    try {
+      const nodeId = resolveTrackedNodeId(req.query.node_id);
+      const windowParam = req.query.window || '24h';
+      const windowHours = parseWindowParam(windowParam);
+      const refresh = String(req.query.refresh || '0') === '1';
+      const limit = Math.min(parseInt(req.query.limit || '250', 10), 500);
+
+      if (!nodeId) {
+        res.json({ tracked_node_id: null, messages: [], from: 0, to: 0 });
+        return;
+      }
+
+      if (refresh && !getVirtualNodeProfile(nodeId)) {
+        await collectMessagesForNode(nodeId);
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const fromSec = windowHours === 'all' ? 0 : nowSec - windowHours * 3600;
+      const messages = getTextMessagesInRange(fromSec, nowSec, nodeId, limit);
+
+      res.json({
+        tracked_node_id: nodeId,
+        messages,
+        from: fromSec,
+        to: nowSec,
+        time_window_hours: windowHours,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/text-messages/:messageKey/map', async (req, res) => {
+    try {
+      const nodeId = resolveTrackedNodeId(req.query.node_id);
+      if (!nodeId) {
+        res.status(400).json({ error: 'tracked node is required' });
+        return;
+      }
+
+      const summary = getTextMessageSummary(nodeId, req.params.messageKey);
+      if (!summary) {
+        res.status(404).json({ error: 'message not found' });
+        return;
+      }
+
+      const points = getTextMessageMapPoints(nodeId, req.params.messageKey);
+      const sender = await getNodeDetails(nodeId);
+      const recipientId = normalizeNodeId(summary.to_node_id);
+      const recipient = recipientId && recipientId !== '4294967295'
+        ? await getNodeDetails(recipientId)
+        : null;
+
+      res.json({
+        tracked_node_id: nodeId,
+        message: summary,
+        sender: sender ? {
+          node_id: sender.node_id,
+          hex_id: sender.hex_id,
+          long_name: sender.long_name,
+          short_name: sender.short_name,
+          lat: sender.lat,
+          lon: sender.lon,
+          altitude: sender.altitude,
+        } : null,
+        recipient: recipient ? {
+          node_id: recipient.node_id,
+          hex_id: recipient.hex_id,
+          long_name: recipient.long_name,
+          short_name: recipient.short_name,
+          lat: recipient.lat,
+          lon: recipient.lon,
+          altitude: recipient.altitude,
+        } : null,
+        points,
       });
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -462,7 +695,53 @@ function createServer() {
   app.post('/api/virtual-nodes', async (req, res) => {
     try {
       const node = await saveVirtualNode(req.body || {});
+      syncVirtualMqttSimulation(listVirtualNodes());
       res.json({ node });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/virtual-nodes/:nodeId/mqtt/announce', async (req, res) => {
+    try {
+      const node = getVirtualNodeProfile(req.params.nodeId);
+      if (!node) {
+        res.status(404).json({ error: 'virtual node not found' });
+        return;
+      }
+
+      const result = await announceVirtualNode(node, {
+        types: req.body?.types,
+      });
+
+      res.json({
+        ok: true,
+        node_id: node.node_id,
+        ...result,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/virtual-nodes/:nodeId/mqtt/text', async (req, res) => {
+    try {
+      const node = getVirtualNodeProfile(req.params.nodeId);
+      if (!node) {
+        res.status(404).json({ error: 'virtual node not found' });
+        return;
+      }
+
+      const result = await sendVirtualTextMessage(node, {
+        text: req.body?.text,
+        toNodeId: req.body?.to_node_id,
+      });
+
+      res.json({
+        ok: true,
+        node_id: node.node_id,
+        ...result,
+      });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -471,6 +750,7 @@ function createServer() {
   app.delete('/api/virtual-nodes/:nodeId', (req, res) => {
     try {
       deleteVirtualNode(req.params.nodeId);
+      syncVirtualMqttSimulation(listVirtualNodes());
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -481,6 +761,7 @@ function createServer() {
 }
 
 function startServer(onReady) {
+  syncVirtualMqttSimulation(listVirtualNodes());
   const app = createServer();
   const server = app.listen(PORT, () => {
     console.log(`[INFO] Web UI available at http://localhost:${PORT}`);
@@ -498,6 +779,10 @@ function startServer(onReady) {
 
   return server;
 }
+
+process.on('exit', () => {
+  stopAllVirtualMqttSimulation();
+});
 
 program
   .command('serve')

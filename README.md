@@ -9,7 +9,7 @@ Mesh Radar is a small Meshtastic dashboard for collecting hearing data, triangul
 - Live map + timeline + triangulation from API and MQTT data
 - Password protection for the panel with HTTP Basic Auth
 - MQTT downlink action to send the current node summary to selected destination nodes
-- Virtual node editor with custom Meshtastic hardware type, role, channels, position, and synthetic observed nodes
+- Virtual node editor with custom Meshtastic hardware type, role, channels, position, synthetic observed nodes, and Meshtastic MQTT simulation
 - Docker Compose startup with optional Cloudflare Tunnel profile
 
 ## Quick start
@@ -47,7 +47,7 @@ MQTT_PUBLISH_FROM_NODE_ID=123456789
 MQTT_PUBLISH_CHANNEL=0
 ```
 
-Virtual nodes do not need extra env vars. They are configured directly in the web UI.
+Virtual nodes do not need extra env vars. They are configured directly in the web UI and use the same `MQTT_BROKER` / `MQTT_USERNAME` / `MQTT_PASSWORD` settings as the listener.
 
 ## Docker
 
@@ -70,3 +70,4 @@ The tunnel service uses `CF_TUNNEL_TOKEN`.
 - The app starts with no tracked node configured.
 - Local DB files are stored in `data/`.
 - Meshtastic hardware / role / channel option lists for virtual nodes are loaded from the official Meshtastic protobuf definitions.
+- MQTT simulation for virtual nodes publishes Meshtastic-compatible `nodeinfo`, `position`, `mapreport`, status and text packets as that virtual node identity only.

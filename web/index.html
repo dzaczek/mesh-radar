@@ -169,7 +169,10 @@
       border-left: 1px solid var(--border);
       display: flex;
       flex-direction: column;
-      overflow: hidden;
+      min-height: 0;
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
     }
 
     .panel-title {
@@ -386,6 +389,69 @@
     .search-item-meta { font-size: 0.75rem; color: var(--muted); margin-top: 4px; line-height: 1.35; }
     .search-item-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
 
+    .detail-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .detail-card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      padding: 8px 10px;
+    }
+
+    .detail-card .label {
+      color: var(--muted);
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 3px;
+    }
+
+    .detail-card .value {
+      color: var(--text);
+      font-size: 0.8rem;
+      line-height: 1.35;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .message-list {
+      max-height: 240px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+    }
+
+    .message-item {
+      padding: 10px 12px;
+      border-bottom: 1px solid #1c2128;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      align-items: flex-start;
+    }
+
+    .message-item:last-child { border-bottom: none; }
+    .message-item.active { background: rgba(88, 166, 255, 0.08); }
+    .message-item-title {
+      font-size: 0.82rem;
+      color: var(--text);
+      line-height: 1.35;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .message-item-meta {
+      font-size: 0.74rem;
+      color: var(--muted);
+      margin-top: 5px;
+      line-height: 1.35;
+    }
+
     .hidden { display: none !important; }
 
     ::-webkit-scrollbar { width: 6px; }
@@ -519,19 +585,52 @@
       <br>
       <span class="pos-label">Confidence: </span>
       <span class="pos-val" id="stat-radius">—</span>
+      <br>
+      <span class="pos-label">Reported node position: </span>
+      <span class="pos-val" id="stat-reported-position">—</span>
     </div>
 
     <div class="panel-title">MQTT summary</div>
     <div class="sidebar-panel stack">
       <p id="mqtt-help">
-        Send the current node summary to selected destination nodes through Meshtastic MQTT downlink.
+        Send the current node summary or a custom text message through Meshtastic MQTT downlink.
       </p>
       <select id="mqtt-targets" class="list-select" multiple></select>
+      <input id="mqtt-direct-channel" class="input" type="number" min="0" step="1" placeholder="Optional channel number for summary or direct text" />
       <div class="row wrap">
         <button class="btn" id="btn-send-mqtt">Send current summary</button>
         <span class="helper" id="mqtt-meta"></span>
       </div>
+      <textarea id="mqtt-direct-text" class="textarea" placeholder="Custom MQTT text to the currently selected node"></textarea>
+      <div class="row wrap">
+        <button class="btn" id="btn-send-mqtt-text">Send custom text to current node</button>
+        <span class="helper" id="mqtt-direct-meta"></span>
+      </div>
       <div class="helper" id="mqtt-status"></div>
+    </div>
+
+    <div class="panel-title">Node details</div>
+    <div class="sidebar-panel stack">
+      <div class="row wrap">
+        <button class="btn" id="btn-refresh-node-details">Refresh details</button>
+        <span class="helper" id="node-details-status"></span>
+      </div>
+      <div class="detail-grid" id="node-details-grid">
+        <div class="detail-card"><div class="label">Status</div><div class="value">Loading…</div></div>
+      </div>
+    </div>
+
+    <div class="panel-title">Outgoing text messages</div>
+    <div class="sidebar-panel stack">
+      <div class="row wrap">
+        <button class="btn" id="btn-refresh-text-messages">Refresh messages</button>
+        <button class="btn danger" id="btn-clear-message-map" style="display:none">Clear map overlay</button>
+        <span class="helper" id="text-messages-status"></span>
+      </div>
+      <div class="helper" id="text-messages-meta"></div>
+      <div class="message-list" id="text-messages-list">
+        <div style="padding:16px;color:var(--muted);font-size:0.82rem;">Loading messages…</div>
+      </div>
     </div>
 
     <div class="panel-title">Receiving nodes</div>
@@ -634,6 +733,52 @@
         <button class="btn" id="virtual-add-channel">+ Channel</button>
       </div>
       <div id="virtual-channel-list" class="stack"></div>
+    </div>
+
+    <div class="stack">
+      <div class="row" style="justify-content:space-between;">
+        <span class="muted-label">MQTT simulation</span>
+        <label class="checkline"><input id="virtual-mqtt-enabled" type="checkbox" /> Simulate Meshtastic MQTT device</label>
+      </div>
+      <p class="helper">
+        Publishes Meshtastic-compatible `nodeinfo`, `position`, `mapreport`, status and text as this virtual node.
+        Sender is always this virtual node, never another node.
+      </p>
+
+      <div class="row wrap">
+        <input id="virtual-mqtt-root-topic" class="input grow" type="text" placeholder="Root topic, e.g. msh/US/2" />
+        <input id="virtual-mqtt-channel-name" class="input" type="text" placeholder="Channel topic, e.g. LongFast" />
+      </div>
+
+      <div class="row wrap">
+        <select id="virtual-mqtt-region" class="select grow"></select>
+        <select id="virtual-mqtt-modem-preset" class="select grow"></select>
+      </div>
+
+      <div class="row wrap">
+        <input id="virtual-mqtt-firmware-version" class="input grow" type="text" placeholder="Firmware version label" />
+        <input id="virtual-mqtt-position-precision" class="input" type="number" min="1" max="32" step="1" placeholder="Precision bits" />
+        <input id="virtual-mqtt-online-nodes" class="input" type="number" min="0" step="1" placeholder="Online nodes" />
+        <input id="virtual-mqtt-interval" class="input" type="number" min="30" step="1" placeholder="Announce interval s" />
+      </div>
+
+      <div class="row wrap">
+        <label class="checkline"><input id="virtual-mqtt-default-channel" type="checkbox" /> Default channel</label>
+        <label class="checkline"><input id="virtual-mqtt-report-location" type="checkbox" /> Report location</label>
+      </div>
+
+      <div class="row wrap">
+        <button class="btn" id="virtual-mqtt-announce-btn">Publish identity now</button>
+        <span class="helper" id="virtual-mqtt-meta"></span>
+      </div>
+
+      <input id="virtual-mqtt-target-node" class="input" type="text" placeholder="Destination node ID or !hex, empty = broadcast" />
+      <textarea id="virtual-mqtt-text" class="textarea" placeholder="Meshtastic text from this virtual node"></textarea>
+
+      <div class="row wrap">
+        <button class="btn" id="virtual-mqtt-send-btn">Send MQTT text</button>
+        <span class="helper" id="virtual-mqtt-status"></span>
+      </div>
     </div>
 
     <div class="stack">

@@ -72,7 +72,37 @@ function listKnownNodes({ withLocationOnly = false, limit = 500 } = {}) {
   return getKnownNodes({ withLocationOnly, limit }).map(hydrateNodeRecord).filter(Boolean);
 }
 
+async function getNodeDetails(nodeId, { forceRefresh = false } = {}) {
+  const normalizedId = normalizeNodeId(nodeId);
+  if (!normalizedId) return null;
+
+  const cached = getNodeWithCache(normalizedId, { forceRefresh });
+  let apiNode = null;
+
+  try {
+    const data = await fetchNode(normalizedId);
+    apiNode = data?.node || data || null;
+  } catch (err) {
+    apiNode = null;
+  }
+
+  const cachedNode = await cached;
+
+  return {
+    node_id: normalizedId,
+    hex_id: toHexNodeId(normalizedId),
+    long_name: apiNode?.long_name || cachedNode?.long_name || null,
+    short_name: apiNode?.short_name || cachedNode?.short_name || null,
+    lat: normalizeCoordinate(apiNode?.latitude ?? cachedNode?.lat),
+    lon: normalizeCoordinate(apiNode?.longitude ?? cachedNode?.lon),
+    altitude: apiNode?.altitude ?? cachedNode?.altitude ?? null,
+    last_heard: cachedNode?.last_heard ?? null,
+    api_node: apiNode,
+  };
+}
+
 module.exports = {
+  getNodeDetails,
   getNodeWithCache,
   hydrateNodeRecord,
   listKnownNodes,

@@ -26,9 +26,14 @@ const state = {
   enums: {
     hardware_models: [],
     device_roles: [],
+    region_codes: [],
+    modem_presets: [],
     channel_roles: [],
   },
   lastRangeData: null,
+  nodeDetails: null,
+  textMessages: [],
+  selectedMessageKey: null,
 };
 
 let map;
@@ -36,6 +41,7 @@ let markerLayer;
 let circleLayer;
 let lineLayer;
 let knownNodeLayer;
+let messageLayer;
 let chart = null;
 let chartData = null;
 let refreshTimer = null;
@@ -53,6 +59,7 @@ function initMap() {
   circleLayer = L.layerGroup().addTo(map);
   lineLayer = L.layerGroup().addTo(map);
   knownNodeLayer = L.layerGroup().addTo(map);
+  messageLayer = L.layerGroup().addTo(map);
 
   map.on('moveend', () => {
     if (state.showKnownNodes) renderKnownNodes();
@@ -110,6 +117,9 @@ function renderMap(data) {
 
   const bounds = [];
   const settings = state.settings;
+  const reportedNode = state.nodeDetails?.lat != null && state.nodeDetails?.lon != null
+    ? state.nodeDetails
+    : null;
 
   if (data.estimated_position) {
     const pos = data.estimated_position;
@@ -141,10 +151,46 @@ function renderMap(data) {
     document.getElementById('pos-highlight').classList.remove('hidden');
     document.getElementById('stat-position').textContent = `${pos.lat}, ${pos.lon}`;
     document.getElementById('stat-radius').textContent = `± ${pos.confidence_radius_km} km`;
+  } else if (reportedNode) {
+    document.getElementById('pos-highlight').classList.remove('hidden');
+    document.getElementById('stat-position').textContent = `${reportedNode.lat}, ${reportedNode.lon}`;
+    document.getElementById('stat-radius').textContent = 'Self-reported by node';
   } else {
     document.getElementById('pos-highlight').classList.add('hidden');
     document.getElementById('stat-position').textContent = '—';
     document.getElementById('stat-radius').textContent = '—';
+  }
+
+  if (reportedNode) {
+    const latLng = [reportedNode.lat, reportedNode.lon];
+    bounds.push(latLng);
+
+    L.circleMarker(latLng, {
+      radius: 8,
+      fillColor: '#3fb950',
+      color: '#ffffff',
+      weight: 2,
+      opacity: 1,
+      fillOpacity: 0.8,
+    }).bindPopup(`
+      <b>Reported node position</b><br>
+      ${escapeHtml(reportedNode.long_name || reportedNode.short_name || reportedNode.node_id)}<br>
+      ID: ${escapeHtml(reportedNode.node_id)}${reportedNode.hex_id ? ` (${escapeHtml(reportedNode.hex_id)})` : ''}<br>
+      ${reportedNode.lat}, ${reportedNode.lon}
+    `).addTo(markerLayer);
+
+    document.getElementById('stat-reported-position').textContent = `${reportedNode.lat}, ${reportedNode.lon}`;
+
+    if (data.estimated_position) {
+      L.polyline([latLng, [data.estimated_position.lat, data.estimated_position.lon]], {
+        color: '#3fb950',
+        weight: 2,
+        opacity: 0.65,
+        dashArray: '8 4',
+      }).addTo(lineLayer);
+    }
+  } else {
+    document.getElementById('stat-reported-position').textContent = '—';
   }
 
   for (const gateway of data.gateways || []) {
@@ -230,6 +276,441 @@ function renderKnownNodes() {
   }
 
   updateKnownNodeCount(visibleCount);
+}
+
+function setHelperStatus(elementId, message, type = '') {
+  const element = document.getElementById(elementId);
+  if (!element) return;
+
+  element.textContent = message === 'ok'
+    ? `Updated ${new Date().toLocaleTimeString('en-GB')}`
+    : message;
+  element.className = 'helper';
+  if (message === 'ok') {
+    element.classList.add('ok');
+  } else if (type) {
+    element.classList.add(type);
+  }
+}
+
+function humanizeKey(value) {
+  return String(value || '')
+    .replaceAll('.', ' ')
+    .replaceAll('_', ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+function isLikelyTimeField(key) {
+  return /(?:^|_)(?:time|timestamp|heard|updated_at|created_at|seen_at|refreshed_at)$/.test(String(key || ''));
+}
+
+function safeJson(value) {
+  try {
+    return JSON.stringify(value, null, Array.isArray(value) ? 0 : 2);
+  } catch (err) {
+    return String(value);
+  }
+}
+
+function formatDetailValue(key, value) {
+  if (value == null || value === '') return '—';
+
+  if (typeof value === 'boolean') {
+    return value ? 'Yes' : 'No';
+  }
+
+  if (typeof value === 'number') {
+    if (isLikelyTimeField(key) && value > 1000000000) {
+      return fmtTime(value);
+    }
+    if (Number.isInteger(value)) return String(value);
+    return value.toFixed(Math.abs(value) >= 10 ? 2 : 6).replace(/\.?0+$/, '');
+  }
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return '—';
+    if (isLikelyTimeField(key)) {
+      const parsed = Date.parse(trimmed);
+      if (!Number.isNaN(parsed)) {
+        return new Date(parsed).toLocaleString('en-GB', { hour12: false });
+      }
+    }
+    return trimmed;
+  }
+
+  if (Array.isArray(value)) {
+    return value.length ? safeJson(value) : '[]';
+  }
+
+  if (typeof value === 'object') {
+    return safeJson(value);
+  }
+
+  return String(value);
+}
+
+function buildNodeDetailEntries(node) {
+  if (!node) return [];
+
+  const entries = [
+    ['Node ID', node.node_id],
+    ['Hex ID', node.hex_id],
+    ['Tracked label', node.tracked_label],
+    ['Long name', node.long_name],
+    ['Short name', node.short_name],
+    ['Virtual node', node.is_virtual],
+    ['Latitude', node.lat],
+    ['Longitude', node.lon],
+    ['Altitude', node.altitude],
+    ['Last heard', node.last_heard],
+    ['MQTT direct possible', node.mqtt_direct_possible],
+    ['MQTT connection state updated at', node.mqtt_connection_state_updated_at],
+  ];
+
+  const seenApiKeys = new Set([
+    'node_id',
+    'node_id_hex',
+    'long_name',
+    'short_name',
+    'latitude',
+    'longitude',
+    'altitude',
+    'mqtt_connection_state_updated_at',
+  ]);
+
+  const apiNode = node.api_node && typeof node.api_node === 'object' ? node.api_node : null;
+  if (apiNode) {
+    for (const key of Object.keys(apiNode).sort()) {
+      if (seenApiKeys.has(key)) continue;
+      entries.push([`API ${humanizeKey(key)}`, apiNode[key]]);
+    }
+  }
+
+  const virtualProfile = node.virtual_profile && typeof node.virtual_profile === 'object'
+    ? node.virtual_profile
+    : null;
+  if (virtualProfile) {
+    for (const key of Object.keys(virtualProfile).sort()) {
+      if (['node_id', 'long_name', 'short_name', 'hex_id', 'lat', 'lon', 'altitude'].includes(key)) continue;
+      entries.push([`Virtual ${humanizeKey(key)}`, virtualProfile[key]]);
+    }
+  }
+
+  return entries.filter(([, value]) => value != null && value !== '');
+}
+
+function renderNodeDetails(node, placeholder = 'No tracked node selected.') {
+  const grid = document.getElementById('node-details-grid');
+  grid.innerHTML = '';
+
+  if (!node) {
+    const card = document.createElement('div');
+    card.className = 'detail-card';
+    card.innerHTML = `<div class="label">Status</div><div class="value">${escapeHtml(placeholder)}</div>`;
+    grid.appendChild(card);
+    return;
+  }
+
+  const entries = buildNodeDetailEntries(node);
+  if (!entries.length) {
+    const card = document.createElement('div');
+    card.className = 'detail-card';
+    card.innerHTML = '<div class="label">Status</div><div class="value">No parameter data available.</div>';
+    grid.appendChild(card);
+    return;
+  }
+
+  for (const [label, value] of entries) {
+    const card = document.createElement('div');
+    card.className = 'detail-card';
+
+    const labelEl = document.createElement('div');
+    labelEl.className = 'label';
+    labelEl.textContent = label;
+
+    const valueEl = document.createElement('div');
+    valueEl.className = 'value';
+    valueEl.textContent = formatDetailValue(label.toLowerCase().replaceAll(' ', '_'), value);
+
+    card.appendChild(labelEl);
+    card.appendChild(valueEl);
+    grid.appendChild(card);
+  }
+}
+
+function isBroadcastNodeId(value) {
+  return String(value || '') === '4294967295';
+}
+
+function describeMessageDestination(message) {
+  if (!message?.to_node_id || isBroadcastNodeId(message.to_node_id)) {
+    return 'Broadcast';
+  }
+  return `To ${message.to_node_id}`;
+}
+
+function updateMessageOverlayButton() {
+  const button = document.getElementById('btn-clear-message-map');
+  button.style.display = state.selectedMessageKey ? '' : 'none';
+}
+
+function clearMessageMap({ preserveSelection = false } = {}) {
+  if (messageLayer) {
+    messageLayer.clearLayers();
+  }
+  if (!preserveSelection) {
+    state.selectedMessageKey = null;
+  }
+  updateMessageOverlayButton();
+  renderTextMessages();
+}
+
+function renderTextMessages(placeholder = 'No outgoing messages in this window.') {
+  const root = document.getElementById('text-messages-list');
+  root.innerHTML = '';
+
+  if (!state.textMessages.length) {
+    root.innerHTML = `<div style="padding:16px;color:var(--muted);font-size:0.82rem;">${escapeHtml(placeholder)}</div>`;
+    updateMessageOverlayButton();
+    return;
+  }
+
+  for (const message of state.textMessages) {
+    const item = document.createElement('div');
+    item.className = 'message-item';
+    if (String(message.message_key) === String(state.selectedMessageKey)) {
+      item.classList.add('active');
+    }
+
+    const body = document.createElement('div');
+    body.style.flex = '1';
+
+    const title = document.createElement('div');
+    title.className = 'message-item-title';
+    title.textContent = message.text || '(empty text message)';
+
+    const meta = document.createElement('div');
+    meta.className = 'message-item-meta';
+    meta.textContent = [
+      fmtTime(message.first_seen),
+      describeMessageDestination(message),
+      message.channel_id ? `Channel ${message.channel_id}` : (message.channel != null ? `Channel #${message.channel}` : null),
+      `${message.reception_count} receptions`,
+      `${message.gateway_count} gateways`,
+      `${message.mapped_count} mapped`,
+      message.best_snr != null ? `Best SNR ${Number(message.best_snr).toFixed(1)} dB` : null,
+      message.best_rssi != null ? `Best RSSI ${Math.round(message.best_rssi)} dBm` : null,
+      message.source ? `Source ${message.source}` : null,
+    ].filter(Boolean).join(' · ');
+
+    body.appendChild(title);
+    body.appendChild(meta);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.flexDirection = 'column';
+    actions.style.gap = '6px';
+    actions.style.alignItems = 'flex-end';
+
+    const mapButton = document.createElement('button');
+    mapButton.className = 'btn';
+    mapButton.textContent = String(message.message_key) === String(state.selectedMessageKey) ? 'Mapped' : 'Map';
+    mapButton.addEventListener('click', () => showMessageOnMap(message.message_key));
+
+    actions.appendChild(mapButton);
+    item.appendChild(body);
+    item.appendChild(actions);
+    root.appendChild(item);
+  }
+
+  updateMessageOverlayButton();
+}
+
+async function loadNodeDetails({ refresh = false } = {}) {
+  if (!state.nodeId) {
+    state.nodeDetails = null;
+    renderNodeDetails(null);
+    updateMqttPanel();
+    setHelperStatus('node-details-status', 'No tracked nodes');
+    return;
+  }
+
+  setHelperStatus('node-details-status', 'Loading…');
+
+  try {
+    const payload = await apiFetch(`/api/node-details?node_id=${encodeURIComponent(state.nodeId)}${refresh ? '&refresh=1' : ''}`);
+    state.nodeDetails = payload.node || null;
+    renderNodeDetails(state.nodeDetails, 'No node details available.');
+    updateMqttPanel();
+    setHelperStatus('node-details-status', 'ok');
+  } catch (err) {
+    state.nodeDetails = null;
+    renderNodeDetails(null, err.message);
+    updateMqttPanel();
+    setHelperStatus('node-details-status', err.message, 'error');
+  }
+}
+
+function messageWindowLabel() {
+  return state.window === 'all' ? 'all data' : state.window;
+}
+
+async function loadTextMessages({ refresh = false } = {}) {
+  if (!state.nodeId) {
+    state.textMessages = [];
+    clearMessageMap();
+    renderTextMessages('No tracked nodes.');
+    document.getElementById('text-messages-meta').textContent = '';
+    setHelperStatus('text-messages-status', 'No tracked nodes');
+    return;
+  }
+
+  setHelperStatus('text-messages-status', refresh ? 'Refreshing from source…' : 'Loading…');
+
+  try {
+    const payload = await apiFetch(`/api/text-messages?node_id=${encodeURIComponent(state.nodeId)}&window=${encodeURIComponent(state.window)}&limit=250${refresh ? '&refresh=1' : ''}`);
+    state.textMessages = payload.messages || [];
+    document.getElementById('text-messages-meta').textContent = `${state.textMessages.length} message(s) · Window ${messageWindowLabel()}`;
+
+    if (state.selectedMessageKey && !state.textMessages.some((message) => String(message.message_key) === String(state.selectedMessageKey))) {
+      clearMessageMap();
+    } else {
+      renderTextMessages();
+    }
+
+    if (!state.textMessages.length) {
+      renderTextMessages();
+    }
+
+    setHelperStatus('text-messages-status', 'ok');
+  } catch (err) {
+    state.textMessages = [];
+    clearMessageMap();
+    renderTextMessages(err.message);
+    document.getElementById('text-messages-meta').textContent = '';
+    setHelperStatus('text-messages-status', err.message, 'error');
+  }
+}
+
+function addOverlayMarker(lat, lon, { color, radius = 7, popupHtml }) {
+  const marker = L.circleMarker([lat, lon], {
+    radius,
+    color: '#ffffff',
+    weight: 1.5,
+    fillColor: color,
+    fillOpacity: 0.8,
+    opacity: 1,
+  });
+
+  if (popupHtml) {
+    marker.bindPopup(popupHtml);
+  }
+
+  marker.addTo(messageLayer);
+  return marker;
+}
+
+function renderMessageOverlay(payload) {
+  messageLayer.clearLayers();
+
+  const bounds = [];
+  const sender = payload.sender;
+  const recipient = payload.recipient;
+  const message = payload.message;
+
+  if (sender?.lat != null && sender?.lon != null) {
+    const popupHtml = `
+      <b>Sender</b><br>
+      ${escapeHtml(sender.long_name || sender.short_name || sender.node_id)}<br>
+      ID: ${escapeHtml(sender.node_id)}${sender.hex_id ? ` (${escapeHtml(sender.hex_id)})` : ''}<br>
+      ${sender.lat}, ${sender.lon}
+    `;
+    addOverlayMarker(sender.lat, sender.lon, { color: '#58a6ff', radius: 9, popupHtml });
+    bounds.push([sender.lat, sender.lon]);
+  }
+
+  if (recipient?.lat != null && recipient?.lon != null) {
+    const popupHtml = `
+      <b>Recipient</b><br>
+      ${escapeHtml(recipient.long_name || recipient.short_name || recipient.node_id)}<br>
+      ID: ${escapeHtml(recipient.node_id)}${recipient.hex_id ? ` (${escapeHtml(recipient.hex_id)})` : ''}<br>
+      ${recipient.lat}, ${recipient.lon}
+    `;
+    addOverlayMarker(recipient.lat, recipient.lon, { color: '#3fb950', radius: 8, popupHtml });
+    bounds.push([recipient.lat, recipient.lon]);
+  }
+
+  if (sender?.lat != null && sender?.lon != null && recipient?.lat != null && recipient?.lon != null) {
+    L.polyline([[sender.lat, sender.lon], [recipient.lat, recipient.lon]], {
+      color: '#3fb950',
+      weight: 2,
+      opacity: 0.85,
+    }).addTo(messageLayer);
+  }
+
+  for (const point of payload.points || []) {
+    if (point.gateway_lat == null || point.gateway_lon == null) continue;
+
+    const popupHtml = `
+      <b>${escapeHtml(point.gateway_name || point.gateway_id || 'Gateway')}</b><br>
+      ID: ${escapeHtml(point.gateway_id || '—')}<br>
+      Receptions: ${point.reception_count}<br>
+      First: ${fmtTime(point.first_seen)}<br>
+      Last: ${fmtTime(point.last_seen)}<br>
+      Best SNR: ${point.best_snr != null ? `${Number(point.best_snr).toFixed(1)} dB` : '—'}<br>
+      Best RSSI: ${point.best_rssi != null ? `${Math.round(point.best_rssi)} dBm` : '—'}
+    `;
+
+    addOverlayMarker(point.gateway_lat, point.gateway_lon, {
+      color: '#d29922',
+      radius: Math.min(12, 5 + Number(point.reception_count || 1)),
+      popupHtml,
+    });
+    bounds.push([point.gateway_lat, point.gateway_lon]);
+
+    if (sender?.lat != null && sender?.lon != null) {
+      L.polyline([[sender.lat, sender.lon], [point.gateway_lat, point.gateway_lon]], {
+        color: '#d29922',
+        weight: 1.5,
+        opacity: 0.5,
+        dashArray: '4 4',
+      }).addTo(messageLayer);
+    }
+  }
+
+  if (!bounds.length) {
+    setHelperStatus('text-messages-status', 'Message loaded, but there are no coordinates to display.');
+    return;
+  }
+
+  if (bounds.length > 1) {
+    map.fitBounds(bounds, { padding: [50, 50], maxZoom: 13 });
+  } else if (bounds.length === 1) {
+    map.setView(bounds[0], Math.max(map.getZoom(), 12));
+  }
+
+  setHelperStatus(
+    'text-messages-status',
+    `Mapped message from ${fmtTime(message.first_seen)} · ${message.gateway_count} gateway(s)`
+  );
+}
+
+async function showMessageOnMap(messageKey) {
+  if (!state.nodeId) return;
+
+  setHelperStatus('text-messages-status', 'Loading map overlay…');
+
+  try {
+    const payload = await apiFetch(`/api/text-messages/${encodeURIComponent(messageKey)}/map?node_id=${encodeURIComponent(state.nodeId)}`);
+    state.selectedMessageKey = String(messageKey);
+    renderMessageOverlay(payload);
+    renderTextMessages();
+  } catch (err) {
+    setHelperStatus('text-messages-status', err.message, 'error');
+  }
 }
 
 function renderStats(data) {
@@ -483,19 +964,39 @@ function updateMqttPanel() {
   const meta = document.getElementById('mqtt-meta');
   const status = document.getElementById('mqtt-status');
   const select = document.getElementById('mqtt-targets');
-  const button = document.getElementById('btn-send-mqtt');
+  const summaryButton = document.getElementById('btn-send-mqtt');
+  const textButton = document.getElementById('btn-send-mqtt-text');
+  const directMeta = document.getElementById('mqtt-direct-meta');
+  const textInput = document.getElementById('mqtt-direct-text');
+  const channelInput = document.getElementById('mqtt-direct-channel');
+  const currentNode = state.nodeDetails;
+  const currentLabel = currentNode?.long_name || currentNode?.short_name || state.nodeId || 'No node selected';
+  const currentIsMqtt = Boolean(currentNode?.mqtt_direct_possible || currentNode?.virtual_profile?.mqtt_enabled);
+  const usesVirtualSender = Boolean(currentNode?.virtual_profile?.mqtt_enabled);
+  const canSend = Boolean(enabled || usesVirtualSender);
 
   status.textContent = '';
   status.className = 'helper';
 
-  if (enabled) {
+  if (usesVirtualSender) {
+    meta.textContent = `Sender: current virtual node ${currentNode.node_id}`;
+  } else if (enabled) {
     meta.textContent = `Downlink sender: ${state.config.mqtt_publish_from_node_id}`;
   } else {
-    meta.textContent = 'Set MQTT_PUBLISH_TOPIC and MQTT_PUBLISH_FROM_NODE_ID to enable.';
+    meta.textContent = 'Missing MQTT publish config: set MQTT_PUBLISH_TOPIC and MQTT_PUBLISH_FROM_NODE_ID.';
   }
 
-  select.disabled = !enabled;
-  button.disabled = !enabled;
+  select.disabled = !state.trackedNodes.length;
+  summaryButton.disabled = !state.trackedNodes.length || !canSend;
+  textButton.disabled = !state.nodeId || !canSend;
+  textInput.disabled = !state.nodeId || !canSend;
+  channelInput.disabled = !state.nodeId || !canSend;
+  textButton.textContent = usesVirtualSender
+    ? 'Send custom text from current virtual node'
+    : 'Send custom text to current node';
+  directMeta.textContent = state.nodeId
+    ? `${currentLabel} · MQTT status: ${currentIsMqtt ? 'reported / enabled' : 'not reported'}${usesVirtualSender ? ' · sender = current virtual' : (enabled ? '' : ' · publish config missing')}`
+    : 'Select a node first';
 }
 
 function renderMqttTargets() {
@@ -566,22 +1067,38 @@ async function loadRangeData() {
   }
 }
 
-async function loadAndRender() {
+async function loadAndRender(options = {}) {
   if (!state.nodeId) {
     renderMap({ estimated_position: null, gateways: [] });
     renderStats({ total_messages: 0, gateways: [] });
     renderTable({ gateways: [] });
+    state.nodeDetails = null;
+    state.textMessages = [];
+    renderNodeDetails(null);
+    clearMessageMap();
+    renderTextMessages('No tracked nodes.');
+    document.getElementById('text-messages-meta').textContent = '';
+    setHelperStatus('node-details-status', 'No tracked nodes');
+    setHelperStatus('text-messages-status', 'No tracked nodes');
     setStatus('No tracked nodes');
     return;
   }
 
+  const refreshNodeDetails = Boolean(options.refreshNodeDetails);
+  const refreshTextMessages = Boolean(options.refreshTextMessages);
   setStatus('Loading…');
 
   try {
-    const [mainData, chartRaw] = await Promise.all([
-      apiFetch(buildRangeUrl()),
-      apiFetch(`/api/chart-data?window=${state.window}${nodeParam()}`),
+    const [mainResult] = await Promise.all([
+      Promise.all([
+        apiFetch(buildRangeUrl()),
+        apiFetch(`/api/chart-data?window=${state.window}${nodeParam()}`),
+      ]),
+      loadNodeDetails({ refresh: refreshNodeDetails }),
+      loadTextMessages({ refresh: refreshTextMessages }),
     ]);
+
+    const [mainData, chartRaw] = mainResult;
 
     chartData = chartRaw;
     renderMap(mainData);
@@ -770,12 +1287,27 @@ async function sendCurrentSummary() {
   const select = document.getElementById('mqtt-targets');
   const targets = Array.from(select.selectedOptions).map((option) => option.value);
   const status = document.getElementById('mqtt-status');
+  const channelRaw = document.getElementById('mqtt-direct-channel').value.trim();
+  const usingVirtualSender = Boolean(state.nodeDetails?.virtual_profile?.mqtt_enabled);
 
   status.textContent = '';
   status.className = 'helper';
 
   if (!targets.length) {
     status.textContent = 'Select at least one destination node.';
+    status.classList.add('error');
+    return;
+  }
+
+  if (!usingVirtualSender && !state.config?.mqtt_publish_enabled) {
+    status.textContent = 'MQTT publish is not configured. Set MQTT_PUBLISH_TOPIC and MQTT_PUBLISH_FROM_NODE_ID.';
+    status.classList.add('error');
+    return;
+  }
+
+  const channel = channelRaw === '' ? undefined : Number.parseInt(channelRaw, 10);
+  if (channelRaw !== '' && (!Number.isFinite(channel) || Number.isNaN(channel) || channel < 0)) {
+    status.textContent = 'Channel must be an integer >= 0.';
     status.classList.add('error');
     return;
   }
@@ -789,13 +1321,19 @@ async function sendCurrentSummary() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        node_id: state.nodeId,
+        source_node_id: state.nodeId,
         targets,
         window: state.window,
+        channel,
       }),
     });
 
-    status.textContent = `Sent to ${payload.count} node(s): ${payload.message}`;
+    const channelLabel = payload.channel == null ? 'default channel' : `channel ${payload.channel}`;
+    if (payload.sender_mode === 'virtual') {
+      status.textContent = `Sent from virtual ${payload.source_node_id} to ${payload.count} node(s) on ${channelLabel}: ${payload.message}`;
+    } else {
+      status.textContent = `Sent to ${payload.count} node(s) on ${channelLabel}: ${payload.message}`;
+    }
     status.classList.add('ok');
   } catch (err) {
     status.textContent = err.message;
@@ -803,6 +1341,87 @@ async function sendCurrentSummary() {
   } finally {
     updateMqttPanel();
     button.textContent = 'Send current summary';
+  }
+}
+
+async function sendCurrentMqttText() {
+  const status = document.getElementById('mqtt-status');
+  const button = document.getElementById('btn-send-mqtt-text');
+  const textInput = document.getElementById('mqtt-direct-text');
+  const channelInput = document.getElementById('mqtt-direct-channel');
+  const select = document.getElementById('mqtt-targets');
+  const selectedTargets = Array.from(select.selectedOptions).map((option) => option.value);
+  const usingVirtualSender = Boolean(state.nodeDetails?.virtual_profile?.mqtt_enabled);
+
+  status.textContent = '';
+  status.className = 'helper';
+
+  if (!state.nodeId) {
+    status.textContent = 'Select a node first.';
+    status.classList.add('error');
+    return;
+  }
+
+  if (!usingVirtualSender && !state.config?.mqtt_publish_enabled) {
+    status.textContent = 'MQTT publish is not configured. Set MQTT_PUBLISH_TOPIC and MQTT_PUBLISH_FROM_NODE_ID.';
+    status.classList.add('error');
+    return;
+  }
+
+  const text = textInput.value.trim();
+  if (!text) {
+    status.textContent = 'Enter a message first.';
+    status.classList.add('error');
+    return;
+  }
+
+  const channelRaw = channelInput.value.trim();
+  const channel = channelRaw === '' ? undefined : Number.parseInt(channelRaw, 10);
+  if (channelRaw !== '' && (!Number.isFinite(channel) || Number.isNaN(channel) || channel < 0)) {
+    status.textContent = 'Channel must be an integer >= 0.';
+    status.classList.add('error');
+    return;
+  }
+
+  button.disabled = true;
+  button.textContent = 'Sending…';
+
+  try {
+    const payload = await apiFetch('/api/mqtt/send-text', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_node_id: usingVirtualSender ? state.nodeId : undefined,
+        node_id: usingVirtualSender ? undefined : state.nodeId,
+        targets: usingVirtualSender ? selectedTargets : undefined,
+        text,
+        channel,
+      }),
+    });
+
+    const channelLabel = usingVirtualSender
+      ? (payload.channel == null ? 'default channel' : `channel ${payload.channel}`)
+      : (payload.payload?.channel == null ? 'default channel' : `channel ${payload.payload.channel}`);
+    if (payload.sender_mode === 'virtual') {
+      if (payload.broadcast) {
+        status.textContent = `Sent custom MQTT text from virtual ${payload.source_node_id} as broadcast on ${channelLabel}.`;
+      } else {
+        status.textContent = `Sent custom MQTT text from virtual ${payload.source_node_id} to ${payload.count} node(s) on ${channelLabel}.`;
+      }
+    } else {
+      const targetLabel = state.nodeDetails?.long_name || state.nodeDetails?.short_name || payload.to_node_id;
+      status.textContent = `Sent custom MQTT text to ${targetLabel} on ${channelLabel}.`;
+    }
+    status.classList.add('ok');
+    textInput.value = '';
+  } catch (err) {
+    status.textContent = err.message;
+    status.classList.add('error');
+  } finally {
+    updateMqttPanel();
+    button.textContent = usingVirtualSender
+      ? 'Send custom text from current virtual node'
+      : 'Send custom text to current node';
   }
 }
 
@@ -852,6 +1471,64 @@ function fillSelectWithOptions(selectId, options) {
     option.textContent = optionData.label;
     select.appendChild(option);
   }
+}
+
+function normalizeTopicPath(value) {
+  return String(value || '')
+    .split('/')
+    .map((segment) => segment.trim())
+    .filter(Boolean)
+    .join('/');
+}
+
+function modemPresetToTopicName(preset) {
+  return String(preset || 'LONG_FAST')
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0) + part.slice(1).toLowerCase())
+    .join('');
+}
+
+function updateVirtualMqttMeta() {
+  const meta = document.getElementById('virtual-mqtt-meta');
+  if (!meta) return;
+
+  const broker = state.config?.mqtt_broker || 'MQTT broker not configured';
+  const root = normalizeTopicPath(document.getElementById('virtual-mqtt-root-topic')?.value || '');
+  const channel = (document.getElementById('virtual-mqtt-channel-name')?.value || '').trim();
+
+  meta.textContent = [
+    `Broker: ${broker}`,
+    root ? `Root: ${root}` : null,
+    channel ? `Channel: ${channel}` : null,
+  ].filter(Boolean).join(' · ');
+}
+
+function clearVirtualMqttStatus() {
+  const status = document.getElementById('virtual-mqtt-status');
+  status.textContent = '';
+  status.className = 'helper';
+}
+
+function setVirtualMqttStatus(message, type = '') {
+  const status = document.getElementById('virtual-mqtt-status');
+  status.textContent = message;
+  status.className = 'helper';
+  if (type) status.classList.add(type);
+}
+
+function applyVirtualMqttDefaults() {
+  const region = document.getElementById('virtual-mqtt-region');
+  const preset = document.getElementById('virtual-mqtt-modem-preset');
+  const channel = document.getElementById('virtual-mqtt-channel-name');
+  const root = document.getElementById('virtual-mqtt-root-topic');
+
+  if (!region.value) region.value = 'US';
+  if (!preset.value) preset.value = 'LONG_FAST';
+  if (!channel.value.trim()) channel.value = modemPresetToTopicName(preset.value);
+  if (!root.value.trim()) root.value = `msh/${region.value || 'US'}/2`;
+  preset.dataset.previous = preset.value;
+  updateVirtualMqttMeta();
 }
 
 function clearVirtualStatus() {
@@ -1138,6 +1815,17 @@ function resetVirtualForm() {
   document.getElementById('virtual-altitude').value = '';
   document.getElementById('virtual-channel-list').innerHTML = '';
   document.getElementById('virtual-observed-list').innerHTML = '';
+  document.getElementById('virtual-mqtt-enabled').checked = false;
+  document.getElementById('virtual-mqtt-root-topic').value = '';
+  document.getElementById('virtual-mqtt-channel-name').value = '';
+  document.getElementById('virtual-mqtt-firmware-version').value = 'Mesh Radar Virtual';
+  document.getElementById('virtual-mqtt-position-precision').value = '16';
+  document.getElementById('virtual-mqtt-online-nodes').value = '0';
+  document.getElementById('virtual-mqtt-interval').value = '900';
+  document.getElementById('virtual-mqtt-default-channel').checked = true;
+  document.getElementById('virtual-mqtt-report-location').checked = true;
+  document.getElementById('virtual-mqtt-target-node').value = '';
+  document.getElementById('virtual-mqtt-text').value = '';
 
   if (state.enums.hardware_models.length) {
     fillSelectWithOptions('virtual-hardware-model', state.enums.hardware_models);
@@ -1147,6 +1835,16 @@ function resetVirtualForm() {
     fillSelectWithOptions('virtual-device-role', state.enums.device_roles);
   }
 
+  if (state.enums.region_codes.length) {
+    fillSelectWithOptions('virtual-mqtt-region', state.enums.region_codes);
+    document.getElementById('virtual-mqtt-region').value = 'US';
+  }
+
+  if (state.enums.modem_presets.length) {
+    fillSelectWithOptions('virtual-mqtt-modem-preset', state.enums.modem_presets);
+    document.getElementById('virtual-mqtt-modem-preset').value = 'LONG_FAST';
+  }
+
   addVirtualChannelRow({
     name: 'Primary',
     role: 'PRIMARY',
@@ -1154,9 +1852,11 @@ function resetVirtualForm() {
     downlink_enabled: true,
   });
   addObservedNodeRow();
+  applyVirtualMqttDefaults();
   updateVirtualNodeIdMeta();
   syncVirtualPickerFromInputs({ recenter: true });
   clearVirtualStatus();
+  clearVirtualMqttStatus();
 }
 
 function fillVirtualForm(node) {
@@ -1173,6 +1873,20 @@ function fillVirtualForm(node) {
   document.getElementById('virtual-hardware-model').value = node.hardware_model;
   document.getElementById('virtual-device-role').value = node.device_role;
 
+  fillSelectWithOptions('virtual-mqtt-region', state.enums.region_codes);
+  fillSelectWithOptions('virtual-mqtt-modem-preset', state.enums.modem_presets);
+  document.getElementById('virtual-mqtt-enabled').checked = Boolean(node.mqtt_enabled);
+  document.getElementById('virtual-mqtt-region').value = node.mqtt_region_code || 'US';
+  document.getElementById('virtual-mqtt-modem-preset').value = node.mqtt_modem_preset || 'LONG_FAST';
+  document.getElementById('virtual-mqtt-root-topic').value = node.mqtt_root_topic || '';
+  document.getElementById('virtual-mqtt-channel-name').value = node.mqtt_channel_name || '';
+  document.getElementById('virtual-mqtt-firmware-version').value = node.mqtt_firmware_version || 'Mesh Radar Virtual';
+  document.getElementById('virtual-mqtt-position-precision').value = node.mqtt_position_precision ?? 16;
+  document.getElementById('virtual-mqtt-online-nodes').value = node.mqtt_online_local_nodes ?? (node.observed_nodes?.length || 0);
+  document.getElementById('virtual-mqtt-interval').value = node.mqtt_broadcast_interval_seconds ?? 900;
+  document.getElementById('virtual-mqtt-default-channel').checked = node.mqtt_has_default_channel !== false;
+  document.getElementById('virtual-mqtt-report-location').checked = node.mqtt_report_location !== false;
+
   document.getElementById('virtual-channel-list').innerHTML = '';
   document.getElementById('virtual-observed-list').innerHTML = '';
 
@@ -1186,9 +1900,11 @@ function fillVirtualForm(node) {
 
   for (const channel of channels) addVirtualChannelRow(channel);
   for (const observed of observedNodes) addObservedNodeRow(observed);
+  applyVirtualMqttDefaults();
   updateVirtualNodeIdMeta();
   syncVirtualPickerFromInputs({ recenter: true });
   clearVirtualStatus();
+  clearVirtualMqttStatus();
 }
 
 async function openVirtualModal() {
@@ -1199,12 +1915,15 @@ async function openVirtualModal() {
     await ensureVirtualMeta();
     fillSelectWithOptions('virtual-hardware-model', state.enums.hardware_models);
     fillSelectWithOptions('virtual-device-role', state.enums.device_roles);
+    fillSelectWithOptions('virtual-mqtt-region', state.enums.region_codes);
+    fillSelectWithOptions('virtual-mqtt-modem-preset', state.enums.modem_presets);
 
     const currentVirtual = state.virtualNodes.find((node) => node.node_id === state.nodeId);
     if (currentVirtual) fillVirtualForm(currentVirtual);
     else resetVirtualForm();
 
     ensureVirtualPickerMap();
+    updateVirtualMqttMeta();
     clearVirtualStatus();
   } catch (err) {
     setVirtualStatus(err.message, 'error');
@@ -1242,6 +1961,17 @@ function readVirtualForm() {
     lat: document.getElementById('virtual-lat').value,
     lon: document.getElementById('virtual-lon').value,
     altitude: document.getElementById('virtual-altitude').value,
+    mqtt_enabled: document.getElementById('virtual-mqtt-enabled').checked,
+    mqtt_root_topic: normalizeTopicPath(document.getElementById('virtual-mqtt-root-topic').value),
+    mqtt_channel_name: document.getElementById('virtual-mqtt-channel-name').value.trim(),
+    mqtt_region_code: document.getElementById('virtual-mqtt-region').value,
+    mqtt_modem_preset: document.getElementById('virtual-mqtt-modem-preset').value,
+    mqtt_firmware_version: document.getElementById('virtual-mqtt-firmware-version').value.trim(),
+    mqtt_has_default_channel: document.getElementById('virtual-mqtt-default-channel').checked,
+    mqtt_report_location: document.getElementById('virtual-mqtt-report-location').checked,
+    mqtt_position_precision: document.getElementById('virtual-mqtt-position-precision').value,
+    mqtt_online_local_nodes: document.getElementById('virtual-mqtt-online-nodes').value,
+    mqtt_broadcast_interval_seconds: document.getElementById('virtual-mqtt-interval').value,
     channels,
     observed_nodes: observedNodes,
   };
@@ -1305,6 +2035,87 @@ async function deleteSelectedVirtualProfile() {
     await loadAndRender();
   } catch (err) {
     setVirtualStatus(err.message, 'error');
+  }
+}
+
+function getSavedVirtualNodeId() {
+  const nodeId = normalizeClientNodeId(document.getElementById('virtual-node-id').value.trim());
+  if (!nodeId) return null;
+  return state.virtualNodes.some((node) => String(node.node_id) === nodeId) ? nodeId : null;
+}
+
+async function publishVirtualMqttIdentity() {
+  const nodeId = getSavedVirtualNodeId();
+  if (!nodeId) {
+    setVirtualMqttStatus('Save the virtual node first, then publish MQTT identity.', 'error');
+    return;
+  }
+
+  clearVirtualMqttStatus();
+  const button = document.getElementById('virtual-mqtt-announce-btn');
+  button.disabled = true;
+  button.textContent = 'Publishing…';
+
+  try {
+    const payload = await apiFetch(`/api/virtual-nodes/${encodeURIComponent(nodeId)}/mqtt/announce`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        types: ['nodeinfo', 'position', 'mapreport'],
+      }),
+    });
+
+    setVirtualMqttStatus(`Published ${payload.count} MQTT packet type(s) for ${nodeId}.`, 'ok');
+  } catch (err) {
+    setVirtualMqttStatus(err.message, 'error');
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Publish identity now';
+  }
+}
+
+async function sendVirtualMqttText() {
+  const nodeId = getSavedVirtualNodeId();
+  if (!nodeId) {
+    setVirtualMqttStatus('Save the virtual node first, then send MQTT text.', 'error');
+    return;
+  }
+
+  const text = document.getElementById('virtual-mqtt-text').value.trim();
+  if (!text) {
+    setVirtualMqttStatus('Enter a text message first.', 'error');
+    return;
+  }
+
+  const targetRaw = document.getElementById('virtual-mqtt-target-node').value.trim();
+  const targetNodeId = targetRaw ? normalizeClientNodeId(targetRaw) : null;
+  if (targetRaw && !targetNodeId) {
+    setVirtualMqttStatus('Destination node ID is invalid.', 'error');
+    return;
+  }
+
+  clearVirtualMqttStatus();
+  const button = document.getElementById('virtual-mqtt-send-btn');
+  button.disabled = true;
+  button.textContent = 'Sending…';
+
+  try {
+    const payload = await apiFetch(`/api/virtual-nodes/${encodeURIComponent(nodeId)}/mqtt/text`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        to_node_id: targetNodeId || undefined,
+      }),
+    });
+
+    const targetLabel = payload.to_node_id ? `to ${payload.to_node_id}` : 'to broadcast';
+    setVirtualMqttStatus(`Sent MQTT text ${targetLabel}.`, 'ok');
+  } catch (err) {
+    setVirtualMqttStatus(err.message, 'error');
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Send MQTT text';
   }
 }
 
@@ -1380,11 +2191,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     state.nodeId = event.target.value || null;
     state.selFrom = null;
     state.selTo = null;
+    state.selectedMessageKey = null;
     document.getElementById('sel-overlay').style.display = 'none';
     document.getElementById('btn-clear-range').style.display = 'none';
     document.getElementById('range-info').textContent = '';
+    clearMessageMap();
     renderMqttTargets();
-    loadAndRender();
+    loadAndRender({ refreshNodeDetails: true, refreshTextMessages: true });
   });
 
   document.getElementById('btn-add-node').addEventListener('click', openModal);
@@ -1415,6 +2228,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('virtual-add-channel').addEventListener('click', () => addVirtualChannelRow());
   document.getElementById('virtual-add-observed').addEventListener('click', () => addObservedNodeRow());
   document.getElementById('virtual-pick-on-map').addEventListener('click', focusVirtualMapPicker);
+  document.getElementById('virtual-mqtt-announce-btn').addEventListener('click', publishVirtualMqttIdentity);
+  document.getElementById('virtual-mqtt-send-btn').addEventListener('click', sendVirtualMqttText);
   document.getElementById('virtual-use-main-center').addEventListener('click', () => {
     const center = map ? map.getCenter() : { lat: 52.0, lng: 19.0 };
     setVirtualCoordinates(center.lat, center.lng);
@@ -1422,6 +2237,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('virtual-node-id').addEventListener('input', updateVirtualNodeIdMeta);
   document.getElementById('virtual-lat').addEventListener('input', () => syncVirtualPickerFromInputs({ recenter: false }));
   document.getElementById('virtual-lon').addEventListener('input', () => syncVirtualPickerFromInputs({ recenter: false }));
+  document.getElementById('virtual-mqtt-root-topic').addEventListener('input', updateVirtualMqttMeta);
+  document.getElementById('virtual-mqtt-channel-name').addEventListener('input', updateVirtualMqttMeta);
+  document.getElementById('virtual-mqtt-region').addEventListener('change', () => {
+    const root = document.getElementById('virtual-mqtt-root-topic');
+    if (!root.value.trim() || root.value.trim().match(/^msh\/[^/]+\/2$/)) {
+      root.value = `msh/${document.getElementById('virtual-mqtt-region').value}/2`;
+    }
+    updateVirtualMqttMeta();
+  });
+  document.getElementById('virtual-mqtt-modem-preset').addEventListener('change', () => {
+    const channel = document.getElementById('virtual-mqtt-channel-name');
+    if (!channel.value.trim() || channel.value.trim() === modemPresetToTopicName(document.getElementById('virtual-mqtt-modem-preset').dataset.previous || 'LONG_FAST')) {
+      channel.value = modemPresetToTopicName(document.getElementById('virtual-mqtt-modem-preset').value);
+    }
+    document.getElementById('virtual-mqtt-modem-preset').dataset.previous = document.getElementById('virtual-mqtt-modem-preset').value;
+    updateVirtualMqttMeta();
+  });
 
   document.querySelectorAll('.btn[data-window]').forEach((button) => {
     button.addEventListener('click', () => {
@@ -1438,13 +2270,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   });
 
-  document.getElementById('btn-refresh').addEventListener('click', loadAndRender);
+  document.getElementById('btn-refresh').addEventListener('click', () => loadAndRender({ refreshNodeDetails: true, refreshTextMessages: true }));
   document.getElementById('btn-settings').addEventListener('click', () => {
     document.getElementById('settings-panel').classList.toggle('open');
   });
   document.getElementById('btn-clear-range').addEventListener('click', clearSelection);
   document.getElementById('btn-known-nodes').addEventListener('click', toggleKnownNodes);
   document.getElementById('btn-send-mqtt').addEventListener('click', sendCurrentSummary);
+  document.getElementById('btn-send-mqtt-text').addEventListener('click', sendCurrentMqttText);
+  document.getElementById('btn-refresh-node-details').addEventListener('click', () => loadNodeDetails({ refresh: true }));
+  document.getElementById('btn-refresh-text-messages').addEventListener('click', () => loadTextMessages({ refresh: true }));
+  document.getElementById('btn-clear-message-map').addEventListener('click', () => {
+    clearMessageMap();
+    setHelperStatus('text-messages-status', 'Map overlay cleared');
+  });
 
   window.addEventListener('resize', () => {
     if (chartData && chart) {
@@ -1457,7 +2296,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (state.showKnownNodes) renderKnownNodes();
   });
 
-  await loadAndRender();
+  await loadAndRender({ refreshNodeDetails: true, refreshTextMessages: true });
 
   refreshTimer = setInterval(() => {
     if (!state.selFrom) loadAndRender();

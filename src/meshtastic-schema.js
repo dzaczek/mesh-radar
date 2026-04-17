@@ -80,6 +80,8 @@ async function loadEnums() {
   return {
     hardware_models: toOptions(extractEnum(meshProto, 'HardwareModel')),
     device_roles: toOptions(extractEnum(configProto, 'Role')),
+    region_codes: toOptions(extractEnum(configProto, 'RegionCode')),
+    modem_presets: toOptions(extractEnum(configProto, 'ModemPreset')),
     channel_roles: toOptions(extractEnum(channelProto, 'Role')),
   };
 }
