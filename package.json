@@ -1,0 +1,24 @@
+{
+  "name": "meshtastic-tracker",
+  "version": "1.0.0",
+  "description": "CLI + web UI do śledzenia węzłów Meshtastic i triangulacji pozycji",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "collect": "node src/index.js collect",
+    "serve": "node src/index.js serve",
+    "watch": "node src/index.js watch",
+    "mqtt-listen": "node src/index.js mqtt-listen",
+    "start": "node src/index.js watch"
+  },
+  "dependencies": {
+    "axios": "^1.7.2",
+    "better-sqlite3": "^9.6.0",
+    "commander": "^12.1.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "mqtt": "^5.15.1",
+    "node-cron": "^3.0.3",
+    "protobufjs": "^8.0.1"
+  }
+}

@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mesh Radar</title>
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #21262d;
+      --accent: #58a6ff;
+      --accent2: #f78166;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --green: #3fb950;
+      --yellow: #d29922;
+      --known: #6e7681;
+    }
+
+    html, body {
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+    }
+
+    #app {
+      display: grid;
+      grid-template-rows: 48px 1fr 210px;
+      grid-template-columns: 1fr 340px;
+      grid-template-areas:
+        "header header"
+        "map sidebar"
+        "chart sidebar";
+      height: 100vh;
+    }
+
+    header {
+      grid-area: header;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 14px;
+      min-width: 0;
+    }
+
+    header h1 {
+      font-size: 0.98rem;
+      font-weight: 700;
+      color: var(--accent);
+      white-space: nowrap;
+      margin-right: 6px;
+    }
+
+    .sep { width: 1px; height: 20px; background: var(--border); flex-shrink: 0; }
+
+    .win-btns { display: flex; gap: 4px; flex-wrap: wrap; }
+
+    .btn {
+      padding: 5px 10px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 0.78rem;
+      transition: all 0.12s ease;
+      white-space: nowrap;
+    }
+
+    .btn:hover { background: #21262d; color: var(--text); }
+    .btn.active { background: #1f3358; color: var(--accent); border-color: var(--accent); }
+    .btn.danger { color: var(--accent2); }
+    .btn.danger:hover { background: #2d1a1a; border-color: var(--accent2); }
+
+    .select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 8px;
+      font-size: 0.8rem;
+      cursor: pointer;
+      max-width: 220px;
+    }
+
+    #status {
+      margin-left: auto;
+      font-size: 0.75rem;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    #status.ok { color: var(--green); }
+    #status.err { color: var(--accent2); }
+
+    #map { grid-area: map; }
+
+    #chart-area {
+      grid-area: chart;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    #chart-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      min-width: 0;
+    }
+
+    #chart-toolbar label,
+    .muted-label {
+      color: var(--muted);
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    #range-info {
+      margin-left: auto;
+      font-size: 0.75rem;
+      color: var(--yellow);
+      white-space: nowrap;
+    }
+
+    #chart-wrap {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      cursor: crosshair;
+    }
+
+    #chart-wrap canvas { display: block; }
+
+    #sel-overlay {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      background: rgba(88, 166, 255, 0.12);
+      border-left: 1px solid var(--accent);
+      border-right: 1px solid var(--accent);
+      pointer-events: none;
+      display: none;
+    }
+
+    #sidebar {
+      grid-area: sidebar;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .panel-title {
+      padding: 8px 12px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+    }
+
+    #settings-panel {
+      display: none;
+      border-bottom: 1px solid var(--border);
+      padding: 10px 12px;
+      background: var(--bg);
+    }
+
+    #settings-panel.open { display: block; }
+
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      gap: 12px;
+    }
+
+    .setting-row:last-child { margin-bottom: 0; }
+    .setting-row label { color: var(--muted); font-size: 0.76rem; }
+    .setting-row input[type=range] { width: 110px; accent-color: var(--accent); }
+    .setting-val { color: var(--accent); font-size: 0.76rem; min-width: 36px; text-align: right; }
+
+    #stats-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1px;
+      background: var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .stat-cell {
+      background: var(--surface);
+      padding: 6px 10px;
+    }
+
+    .stat-cell .label {
+      font-size: 0.65rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .stat-cell .value {
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--text);
+      margin-top: 1px;
+    }
+
+    #pos-highlight {
+      padding: 7px 12px;
+      background: #1f3358;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.76rem;
+    }
+
+    #pos-highlight .pos-label { color: var(--muted); }
+    #pos-highlight .pos-val { color: var(--accent); font-weight: 600; }
+    #pos-highlight.hidden { display: none; }
+
+    .sidebar-panel {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .sidebar-panel p {
+      color: var(--muted);
+      font-size: 0.75rem;
+      line-height: 1.35;
+    }
+
+    .stack { display: flex; flex-direction: column; gap: 8px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row.wrap { flex-wrap: wrap; }
+    .grow { flex: 1; min-width: 0; }
+
+    .input,
+    .textarea,
+    .list-select {
+      width: 100%;
+      padding: 7px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      color: var(--text);
+      font-size: 0.82rem;
+    }
+
+    .textarea { resize: vertical; min-height: 72px; }
+    .list-select { min-height: 96px; padding: 6px; }
+
+    .helper {
+      color: var(--muted);
+      font-size: 0.72rem;
+      line-height: 1.35;
+    }
+
+    .helper.error { color: var(--accent2); }
+    .helper.ok { color: var(--green); }
+
+    .editor-row {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr)) auto;
+      gap: 8px;
+      align-items: center;
+      padding: 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+    }
+
+    .editor-row.compact {
+      grid-template-columns: repeat(5, minmax(0, 1fr)) auto;
+    }
+
+    .checkline {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 0.75rem;
+      white-space: nowrap;
+    }
+
+    .virtual-map {
+      height: 260px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: #0b0f14;
+    }
+
+    .virtual-map.focused {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.45);
+    }
+
+    .virtual-id-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 160px;
+      gap: 8px;
+      align-items: center;
+    }
+
+    #gw-scroll { flex: 1; overflow-y: auto; }
+    table { width: 100%; border-collapse: collapse; }
+
+    thead th {
+      position: sticky;
+      top: 0;
+      background: var(--bg);
+      color: var(--muted);
+      font-size: 0.65rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    tbody tr { border-bottom: 1px solid #1c2128; cursor: pointer; transition: background 0.1s; }
+    tbody tr:hover { background: #1c2128; }
+    tbody td { padding: 6px 8px; color: #cdd1d6; vertical-align: middle; }
+    .gw-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; flex-shrink: 0; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px 8px;
+      font-size: 0.72rem;
+      color: var(--muted);
+      background: var(--bg);
+    }
+
+    .badge strong { color: var(--text); font-weight: 600; }
+
+    .search-results {
+      max-height: 280px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+    }
+
+    .search-item {
+      padding: 10px 12px;
+      border-bottom: 1px solid #1c2128;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      align-items: flex-start;
+    }
+
+    .search-item:last-child { border-bottom: none; }
+    .search-item-title { font-size: 0.84rem; color: var(--text); font-weight: 600; }
+    .search-item-meta { font-size: 0.75rem; color: var(--muted); margin-top: 4px; line-height: 1.35; }
+    .search-item-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+
+    .hidden { display: none !important; }
+
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+    @media (max-width: 980px) {
+      html, body { overflow: auto; }
+      #app {
+        grid-template-rows: auto 44vh auto auto;
+        grid-template-columns: 1fr;
+        grid-template-areas:
+          "header"
+          "map"
+          "chart"
+          "sidebar";
+        height: auto;
+        min-height: 100vh;
+      }
+
+      header {
+        flex-wrap: wrap;
+        align-items: center;
+        padding: 10px 12px;
+      }
+
+      #status {
+        width: 100%;
+        margin-left: 0;
+      }
+
+      #sidebar { min-height: 0; }
+      .select { max-width: 100%; }
+      .editor-row,
+      .editor-row.compact,
+      .virtual-id-row { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>Mesh Radar</h1>
+
+    <div class="sep"></div>
+
+    <div class="win-btns">
+      <button class="btn active" data-window="24h">24 h</button>
+      <button class="btn" data-window="7d">7 d</button>
+      <button class="btn" data-window="14d">14 d</button>
+      <button class="btn" data-window="30d">30 d</button>
+      <button class="btn" data-window="all">All</button>
+    </div>
+
+    <div class="sep"></div>
+
+    <select id="node-select" class="select">
+      <option value="">Loading nodes…</option>
+    </select>
+    <button class="btn" id="btn-add-node">+ Track node</button>
+    <button class="btn" id="btn-virtual-node">+ Virtual node</button>
+
+    <div class="sep"></div>
+
+    <button class="btn" id="btn-known-nodes">Show area nodes</button>
+    <button class="btn" id="btn-refresh">Refresh</button>
+    <button class="btn" id="btn-settings">Settings</button>
+    <button class="btn danger" id="btn-clear-range" style="display:none">Clear selection</button>
+
+    <span id="status">Loading…</span>
+  </header>
+
+  <div id="map"></div>
+
+  <div id="chart-area">
+    <div id="chart-toolbar">
+      <label>Timeline</label>
+      <span class="helper">Drag on the chart to recalculate the map for a selected time range.</span>
+      <span class="badge" id="known-node-badge"><span>Area nodes</span><strong id="known-node-count">0</strong></span>
+      <span id="range-info"></span>
+    </div>
+    <div id="chart-wrap">
+      <canvas id="timeline-chart"></canvas>
+      <div id="sel-overlay"></div>
+    </div>
+  </div>
+
+  <div id="sidebar">
+    <div id="settings-panel">
+      <div class="panel-title" style="border:none;padding:0 0 6px;margin-bottom:8px">Triangulation settings</div>
+
+      <div class="setting-row">
+        <label>SNR weight</label>
+        <input type="range" id="set-snr-weight" min="0" max="3" step="0.1" value="1.0" />
+        <span class="setting-val" id="val-snr-weight">1.0</span>
+      </div>
+
+      <div class="setting-row">
+        <label>Min hearings / gateway</label>
+        <input type="range" id="set-min-hearings" min="1" max="20" step="1" value="1" />
+        <span class="setting-val" id="val-min-hearings">1</span>
+      </div>
+
+      <div class="setting-row">
+        <label>Confidence circle opacity</label>
+        <input type="range" id="set-circle-opacity" min="0" max="0.5" step="0.01" value="0.08" />
+        <span class="setting-val" id="val-circle-opacity">0.08</span>
+      </div>
+
+      <div class="setting-row">
+        <label>Gateway marker size</label>
+        <input type="range" id="set-marker-size" min="4" max="20" step="1" value="8" />
+        <span class="setting-val" id="val-marker-size">8</span>
+      </div>
+    </div>
+
+    <div id="stats-bar">
+      <div class="stat-cell">
+        <div class="label">Messages</div>
+        <div class="value" id="stat-messages">—</div>
+      </div>
+      <div class="stat-cell">
+        <div class="label">Gateways</div>
+        <div class="value" id="stat-gateways">—</div>
+      </div>
+    </div>
+
+    <div id="pos-highlight" class="hidden">
+      <span class="pos-label">Est. position: </span>
+      <span class="pos-val" id="stat-position">—</span>
+      <br>
+      <span class="pos-label">Confidence: </span>
+      <span class="pos-val" id="stat-radius">—</span>
+    </div>
+
+    <div class="panel-title">MQTT summary</div>
+    <div class="sidebar-panel stack">
+      <p id="mqtt-help">
+        Send the current node summary to selected destination nodes through Meshtastic MQTT downlink.
+      </p>
+      <select id="mqtt-targets" class="list-select" multiple></select>
+      <div class="row wrap">
+        <button class="btn" id="btn-send-mqtt">Send current summary</button>
+        <span class="helper" id="mqtt-meta"></span>
+      </div>
+      <div class="helper" id="mqtt-status"></div>
+    </div>
+
+    <div class="panel-title">Receiving nodes</div>
+    <div id="gw-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Node</th>
+            <th>Last seen</th>
+            <th>#</th>
+            <th>SNR</th>
+            <th>RSSI</th>
+          </tr>
+        </thead>
+        <tbody id="gw-tbody">
+          <tr><td colspan="5" style="text-align:center;padding:20px;color:var(--muted)">Loading…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div id="modal-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:9999;align-items:center;justify-content:center;padding:24px;">
+  <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:24px;width:560px;max-width:100%;max-height:90vh;display:flex;flex-direction:column;gap:14px;">
+    <div class="row" style="justify-content:space-between;align-items:flex-start;">
+      <div>
+        <h2 style="font-size:1rem;color:var(--accent);margin-bottom:6px;">Track a node</h2>
+        <p class="helper">Search cached nodes by name or ID. Exact ID queries also try the remote API.</p>
+      </div>
+      <button class="btn" id="modal-cancel">Close</button>
+    </div>
+
+    <div class="row">
+      <input id="modal-search-query" class="input grow" type="text" placeholder="Search by node ID, !hex, long name, or short name" />
+      <button class="btn" id="modal-search-btn">Search</button>
+    </div>
+
+    <input id="modal-node-label" class="input" type="text" placeholder="Optional custom label for tracking list" />
+
+    <div id="modal-search-meta" class="helper"></div>
+    <div id="modal-error" class="helper error hidden"></div>
+
+    <div id="modal-results" class="search-results">
+      <div style="padding:16px;color:var(--muted);font-size:0.82rem;">Start with a name or node ID.</div>
+    </div>
+  </div>
+</div>
+
+<div id="virtual-modal-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:10000;align-items:center;justify-content:center;padding:24px;overflow:auto;">
+  <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:24px;width:920px;max-width:100%;max-height:92vh;display:flex;flex-direction:column;gap:14px;overflow:auto;">
+    <div class="row" style="justify-content:space-between;align-items:flex-start;">
+      <div>
+        <h2 style="font-size:1rem;color:var(--accent);margin-bottom:6px;">Virtual node</h2>
+        <p class="helper">Define a local Meshtastic-like node with custom ID, type, position, channels and observed nodes.</p>
+      </div>
+      <button class="btn" id="virtual-close">Close</button>
+    </div>
+
+    <div class="row wrap">
+      <select id="virtual-existing-select" class="select grow"></select>
+      <button class="btn" id="virtual-load-btn">Load profile</button>
+      <button class="btn danger" id="virtual-delete-btn">Delete</button>
+    </div>
+
+    <div class="virtual-id-row">
+      <input id="virtual-node-id" class="input grow" type="text" placeholder="Node ID or !hex" />
+      <button class="btn" id="virtual-generate-id">Generate ID</button>
+      <input id="virtual-long-name" class="input grow" type="text" placeholder="Long name" />
+      <input id="virtual-short-name" class="input" type="text" placeholder="Short name" style="max-width:160px;" />
+    </div>
+    <div class="helper" id="virtual-node-id-meta">Use decimal or !hex node ID.</div>
+
+    <div class="row wrap">
+      <select id="virtual-hardware-model" class="select grow"></select>
+      <select id="virtual-device-role" class="select grow"></select>
+    </div>
+
+    <div class="row wrap">
+      <input id="virtual-lat" class="input" type="number" step="0.000001" placeholder="Latitude" />
+      <input id="virtual-lon" class="input" type="number" step="0.000001" placeholder="Longitude" />
+      <input id="virtual-altitude" class="input" type="number" step="1" placeholder="Altitude" />
+      <button class="btn" id="virtual-pick-on-map">Pick on map</button>
+    </div>
+    <div class="helper">Use `Pick on map`, click inside the map picker, or drag the marker.</div>
+
+    <div class="stack">
+      <div class="row" style="justify-content:space-between;">
+        <span class="muted-label">Position picker</span>
+        <div class="row wrap">
+          <button class="btn" id="virtual-use-main-center">Use main map center</button>
+          <span class="helper">Click map or drag marker to set latitude and longitude.</span>
+        </div>
+      </div>
+      <div id="virtual-map" class="virtual-map"></div>
+    </div>
+
+    <div class="stack">
+      <div class="row" style="justify-content:space-between;">
+        <span class="muted-label">Channels</span>
+        <button class="btn" id="virtual-add-channel">+ Channel</button>
+      </div>
+      <div id="virtual-channel-list" class="stack"></div>
+    </div>
+
+    <div class="stack">
+      <div class="row" style="justify-content:space-between;">
+        <span class="muted-label">Observed nodes</span>
+        <button class="btn" id="virtual-add-observed">+ Observed node</button>
+      </div>
+      <div id="virtual-observed-list" class="stack"></div>
+    </div>
+
+    <div id="virtual-status" class="helper"></div>
+
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn" id="virtual-reset-btn">New profile</button>
+      <button class="btn" id="virtual-save-btn" style="background:#1f3358;color:var(--accent);border-color:var(--accent);">Save virtual node</button>
+    </div>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

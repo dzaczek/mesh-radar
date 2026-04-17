@@ -1,0 +1,24 @@
+services:
+  mesh-radar:
+    build: .
+    container_name: mesh-radar
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${WEB_PORT:-3000}:${WEB_PORT:-3000}"
+    volumes:
+      - ./data:/app/data
+    command: npm run watch
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: mesh-radar-tunnel
+    restart: unless-stopped
+    depends_on:
+      - mesh-radar
+    profiles:
+      - tunnel
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate run
